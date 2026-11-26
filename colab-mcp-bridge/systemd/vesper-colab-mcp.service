@@ -1,0 +1,13 @@
+[Unit]
+Description=Vesper Sovereign Streamable-HTTP Google Colab MCP Bridge (:8788)
+After=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/vesper-colab-mcp.env
+ExecStart=%h/sovereign-connectors/colab-mcp-bridge/.venv/bin/python %h/sovereign-connectors/colab-mcp-bridge/vesper_colab_mcp_streamable_http_bridge.py --host 127.0.0.1 --port 8788
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
