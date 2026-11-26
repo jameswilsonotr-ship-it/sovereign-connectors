@@ -8,27 +8,38 @@ Pinned for mcp[cli]>=1.8.0,<2 (verified live on 127.0.0.1:8788 with ~/.config/co
 
 `colab exec` does not accept a code string as a positional argument. Payloads are
 written to a temp file and invoked as `colab exec --file <tmp> [--timeout N] [-s ID]`.
+
+Dual auth on /mcp:
+  * existing static Authorization: Bearer <COLAB_MCP_BRIDGE_TOKEN> (Grok / Composio)
+  * MCP OAuth 2.1 + RFC 7591 DCR (Gemini Spark), persisted at
+    ~/.config/vesper-colab-mcp-oauth.json
 """
 
 import argparse
+import base64
 import contextlib
+import hashlib
+import hmac
+import html
 import json
 import os
 import re
+import secrets
 import subprocess
 import tempfile
 import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlencode, urlparse
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Mount, Route
 import uvicorn
 
@@ -349,21 +360,622 @@ def colab_stop_runtime(session_id: Optional[str] = None) -> Dict[str, Any]:
     """Stop a named Colab session (`-s session_id`), or every listed session if omitted, so zero CUs burn."""
     return _stop_runtime(session_id)
 
+# ---------------------------------------------------------------------------
+# MCP OAuth 2.1 + Dynamic Client Registration (fleet-compatible with Notejoy)
+# ---------------------------------------------------------------------------
+
+DEFAULT_PUBLIC_ORIGIN = "https://olette-box-1-1.tail74fa86.ts.net:8443"
+OAUTH_STORE_PATH = Path(os.environ.get(
+    "COLAB_MCP_OAUTH_STORE",
+    Path.home() / ".config/vesper-colab-mcp-oauth.json",
+))
+ACCESS_TTL_SEC = 24 * 3600
+REFRESH_TTL_SEC = 30 * 24 * 3600
+AUTH_CODE_TTL_SEC = 5 * 60
+CSRF_TTL_SEC = 10 * 60
+
+STATIC_OAUTH_CLIENT_ID = os.environ.get("COLAB_MCP_OAUTH_CLIENT_ID", "").strip()
+STATIC_OAUTH_CLIENT_SECRET = os.environ.get("COLAB_MCP_OAUTH_CLIENT_SECRET", "").strip()
+STATIC_OAUTH_REDIRECT_URIS = [
+    u.strip() for u in os.environ.get("COLAB_MCP_OAUTH_REDIRECT_URIS", "").split(",") if u.strip()
+]
+
+_oauth_lock = threading.Lock()
+
+CORS_HEADERS = {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS, DELETE, HEAD",
+    "Access-Control-Allow-Headers": (
+        "Authorization, Content-Type, Accept, mcp-session-id, "
+        "MCP-Protocol-Version, Last-Event-ID"
+    ),
+    "Access-Control-Expose-Headers": "mcp-session-id, WWW-Authenticate",
+    "Access-Control-Max-Age": "600",
+}
+
+_PUBLIC_EXACT = {
+    "/healthz",
+    "/.well-known/oauth-protected-resource",
+    "/.well-known/oauth-protected-resource/mcp",
+    "/.well-known/oauth-authorization-server",
+    "/.well-known/oauth-authorization-server/mcp",
+    "/.well-known/openid-configuration",
+    "/register",
+    "/authorize",
+    "/token",
+}
+
+
+def public_origin(request: Optional[Request] = None) -> str:
+    """Public issuer/resource origin: env, else forwarded Host, else the Funnel default."""
+    env = os.environ.get("COLAB_MCP_PUBLIC_ORIGIN", "").strip().rstrip("/")
+    if env:
+        return env
+    if request is not None:
+        host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").strip()
+        proto = (request.headers.get("x-forwarded-proto") or "").strip()
+        if not proto:
+            scheme = request.url.scheme or "https"
+            proto = "http" if scheme == "http" and host.startswith(("127.", "localhost")) else "https"
+        if host and not host.startswith(("127.", "localhost", "[::1]", "0.0.0.0")):
+            return f"{proto}://{host}".rstrip("/")
+    return DEFAULT_PUBLIC_ORIGIN
+
+
+def _www_authenticate(origin: str) -> str:
+    return f'Bearer resource_metadata="{origin}/.well-known/oauth-protected-resource"'
+
+
+def _is_public_path(path: str) -> bool:
+    if path in _PUBLIC_EXACT:
+        return True
+    return path.startswith("/.well-known/oauth-protected-resource")
+
+
+def _consteq(a: str, b: str) -> bool:
+    ba = (a or "").encode("utf-8")
+    bb = (b or "").encode("utf-8")
+    if not ba or not bb or len(ba) != len(bb):
+        hmac.compare_digest(b"x", b"x")
+        return False
+    return hmac.compare_digest(ba, bb)
+
+
+def _sha256_hex(value: str) -> str:
+    return hashlib.sha256((value or "").encode("utf-8")).hexdigest()
+
+
+def pkce_challenge_s256(verifier: str) -> str:
+    digest = hashlib.sha256((verifier or "").encode("ascii")).digest()
+    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+
+
+def _valid_redirect_uri(uri: str) -> bool:
+    try:
+        ru = urlparse(uri)
+    except Exception:
+        return False
+    if not ru.scheme or not ru.scheme.isascii() or not re.match(r"^[a-z][a-z0-9+.-]*$", ru.scheme, re.I):
+        return False
+    if ru.scheme in {"http", "https"} and not ru.netloc:
+        return False
+    return True
+
+
+def _empty_store() -> Dict[str, Any]:
+    return {"clients": {}, "codes": {}, "csrf": {}, "access": {}, "refresh": {}}
+
+
+def _oauth_load() -> Dict[str, Any]:
+    try:
+        raw = json.loads(OAUTH_STORE_PATH.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return _empty_store()
+        for key in ("clients", "codes", "csrf", "access", "refresh"):
+            raw.setdefault(key, {})
+            if not isinstance(raw[key], dict):
+                raw[key] = {}
+        return raw
+    except FileNotFoundError:
+        return _empty_store()
+    except (json.JSONDecodeError, OSError):
+        return _empty_store()
+
+
+def _purge_expired(st: Dict[str, Any], now: Optional[int] = None) -> None:
+    now = int(time.time() if now is None else now)
+    for bucket in ("codes", "csrf", "access", "refresh"):
+        recs = st.get(bucket) or {}
+        st[bucket] = {k: v for k, v in recs.items() if int((v or {}).get("exp") or 0) > now}
+
+
+def _oauth_save(st: Dict[str, Any]) -> None:
+    _purge_expired(st)
+    path = OAUTH_STORE_PATH
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".vesper-colab-mcp-oauth.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(st, fh, indent=2, sort_keys=True)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        os.chmod(path, 0o600)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _static_client_record() -> Optional[Dict[str, Any]]:
+    if not STATIC_OAUTH_CLIENT_ID:
+        return None
+    method = "client_secret_post" if STATIC_OAUTH_CLIENT_SECRET else "none"
+    return {
+        "client_id": STATIC_OAUTH_CLIENT_ID,
+        "client_name": "static-env",
+        "redirect_uris": list(STATIC_OAUTH_REDIRECT_URIS),
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"],
+        "token_endpoint_auth_method": method,
+        "static": True,
+    }
+
+
+def _get_client(st: Dict[str, Any], client_id: str) -> Optional[Dict[str, Any]]:
+    cid = (client_id or "").strip()
+    if not cid:
+        return None
+    if STATIC_OAUTH_CLIENT_ID and cid == STATIC_OAUTH_CLIENT_ID:
+        return _static_client_record()
+    rec = (st.get("clients") or {}).get(cid)
+    return rec if isinstance(rec, dict) else None
+
+
+def _redirect_uri_allowed(client: Dict[str, Any], redirect_uri: str) -> bool:
+    if not _valid_redirect_uri(redirect_uri):
+        return False
+    allowed = list(client.get("redirect_uris") or [])
+    if allowed:
+        return redirect_uri in allowed
+    return bool(client.get("static"))
+
+
+def _client_secret_ok(client: Dict[str, Any], presented: str) -> bool:
+    if client.get("static") and STATIC_OAUTH_CLIENT_SECRET:
+        return _consteq(presented, STATIC_OAUTH_CLIENT_SECRET)
+    stored = (client.get("client_secret_hash") or "").strip()
+    if not stored or not presented:
+        return False
+    return _consteq(stored, _sha256_hex(presented))
+
+
+def _parse_basic_auth(header: str) -> Optional[Tuple[str, str]]:
+    if not header or not header.lower().startswith("basic "):
+        return None
+    try:
+        raw = base64.b64decode(header.split(None, 1)[1].encode("ascii"), validate=False).decode("utf-8")
+    except Exception:
+        return None
+    if ":" not in raw:
+        return None
+    cid, _, secret = raw.partition(":")
+    return cid, secret
+
+
+def _is_public_client(client: Dict[str, Any]) -> bool:
+    method = (client.get("token_endpoint_auth_method") or "none").strip() or "none"
+    if client.get("static") and not STATIC_OAUTH_CLIENT_SECRET:
+        return True
+    return method == "none" and not client.get("client_secret_hash")
+
+
+def _oauth_error(status: int, error: str, description: Optional[str] = None) -> JSONResponse:
+    payload: Dict[str, Any] = {"error": error}
+    if description:
+        payload["error_description"] = description
+    return JSONResponse(payload, status_code=status, headers={"cache-control": "no-store", **CORS_HEADERS})
+
+
+def _oauth_json(payload: Dict[str, Any], status: int = 200) -> JSONResponse:
+    return JSONResponse(payload, status_code=status, headers={"cache-control": "no-store", **CORS_HEADERS})
+
+
+def _authenticate_oauth_client(
+    request: Request, body: Dict[str, Any], st: Dict[str, Any]
+) -> Tuple[Optional[Dict[str, Any]], Optional[JSONResponse]]:
+    basic = _parse_basic_auth(request.headers.get("authorization") or "")
+    client_id = (basic[0] if basic else "") or str(body.get("client_id") or "").strip()
+    presented_secret = (basic[1] if basic else "") or str(body.get("client_secret") or "")
+    client = _get_client(st, client_id)
+    if not client:
+        return None, _oauth_error(401, "invalid_client", "Unknown client_id")
+    if _is_public_client(client):
+        if presented_secret:
+            return None, _oauth_error(401, "invalid_client", "Public client must not send a client_secret")
+        return {**client, "client_id": client_id}, None
+    if not presented_secret or not _client_secret_ok(client, presented_secret):
+        return None, _oauth_error(401, "invalid_client", "Client authentication failed")
+    return {**client, "client_id": client_id}, None
+
+
+def _mint_tokens(st: Dict[str, Any], client_id: str, scope: str = "mcp") -> Dict[str, Any]:
+    now = int(time.time())
+    access = secrets.token_urlsafe(32)
+    refresh = secrets.token_urlsafe(32)
+    st.setdefault("access", {})[_sha256_hex(access)] = {
+        "client_id": client_id, "scope": scope, "exp": now + ACCESS_TTL_SEC,
+    }
+    st.setdefault("refresh", {})[_sha256_hex(refresh)] = {
+        "client_id": client_id, "scope": scope, "exp": now + REFRESH_TTL_SEC,
+    }
+    return {
+        "access_token": access,
+        "token_type": "Bearer",
+        "expires_in": ACCESS_TTL_SEC,
+        "refresh_token": refresh,
+        "scope": scope,
+    }
+
+
+def oauth_access_token_ok(token: str) -> bool:
+    if not token:
+        return False
+    with _oauth_lock:
+        st = _oauth_load()
+        rec = (st.get("access") or {}).get(_sha256_hex(token))
+        return bool(rec and int(rec.get("exp") or 0) > int(time.time()))
+
+
+def static_bearer_ok(presented: str) -> bool:
+    if not BRIDGE_TOKEN or not presented:
+        return False
+    return _consteq(presented, BRIDGE_TOKEN)
+
+
+async def _read_oauth_body(request: Request) -> Dict[str, Any]:
+    from urllib.parse import parse_qs
+    ctype = (request.headers.get("content-type") or "").split(";")[0].strip().lower()
+    raw = await request.body()
+    if not raw:
+        return {}
+    if ctype == "application/json":
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            return data if isinstance(data, dict) else {}
+        except json.JSONDecodeError:
+            return {}
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return {}
+    parsed = parse_qs(text, keep_blank_values=True)
+    return {k: (vs[-1] if vs else "") for k, vs in parsed.items()}
+
+
+def _authorize_html(client: Dict[str, Any], fields: Dict[str, str], error: Optional[str] = None) -> str:
+    hidden = []
+    for key, val in fields.items():
+        hidden.append(
+            f'<input type="hidden" name="{html.escape(key, quote=True)}" '
+            f'value="{html.escape(val, quote=True)}">'
+        )
+    err = f'<p style="color:#f77">{html.escape(error)}</p>' if error else ""
+    name = html.escape(str(client.get("client_name") or client.get("client_id") or "MCP client"))
+    redir = html.escape(fields.get("redirect_uri") or "")
+    cid = html.escape(str(client.get("client_id") or fields.get("client_id") or ""))
+    return (
+        "<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n"
+        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n"
+        "<title>Approve Colab MCP access</title>\n"
+        "<body style=\"font-family:system-ui,sans-serif;background:#111;color:#eee;"
+        "max-width:440px;margin:12vh auto;padding:0 20px\">\n"
+        "  <h2 style=\"margin-bottom:8px\">Vesper Colab MCP</h2>\n"
+        f"  <p>Approve access for <strong>{name}</strong> to this Colab MCP bridge?</p>\n"
+        f"  <p style=\"color:#9aa;font-size:14px\">Client: <code>{cid}</code><br>"
+        f"Redirect: <code style=\"word-break:break-all\">{redir}</code></p>\n"
+        f"  {err}\n"
+        "  <form method=\"post\" action=\"/authorize\">\n"
+        f"    {''.join(hidden)}\n"
+        "    <button type=\"submit\" name=\"approve\" value=\"1\"\n"
+        "      style=\"margin-top:14px;width:100%;padding:12px;font-size:16px;"
+        "border-radius:8px;border:0;background:#3b82f6;color:#fff;cursor:pointer\">\n"
+        "      Approve\n"
+        "    </button>\n"
+        "  </form>\n"
+        "  <p style=\"color:#666;font-size:12px;margin-top:24px\">"
+        "Click Approve to issue a short-lived authorization code. No secret paste required.</p>\n"
+        "</body>\n</html>\n"
+    )
+
+
+async def oauth_protected_resource(request: Request) -> JSONResponse:
+    origin = public_origin(request)
+    return _oauth_json({
+        "resource": f"{origin}/mcp",
+        "authorization_servers": [origin],
+        "bearer_methods_supported": ["header"],
+        "scopes_supported": ["mcp"],
+    })
+
+
+async def oauth_authorization_server(request: Request) -> JSONResponse:
+    origin = public_origin(request)
+    return _oauth_json({
+        "issuer": origin,
+        "authorization_endpoint": f"{origin}/authorize",
+        "token_endpoint": f"{origin}/token",
+        "registration_endpoint": f"{origin}/register",
+        "response_types_supported": ["code"],
+        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "token_endpoint_auth_methods_supported": ["none", "client_secret_post", "client_secret_basic"],
+        "code_challenge_methods_supported": ["S256"],
+        "scopes_supported": ["mcp"],
+    })
+
+
+async def oauth_register(request: Request) -> JSONResponse:
+    body = await _read_oauth_body(request)
+    redirect_uris = body.get("redirect_uris") or []
+    if isinstance(redirect_uris, str):
+        redirect_uris = [redirect_uris]
+    if not isinstance(redirect_uris, list) or not redirect_uris:
+        return _oauth_error(400, "invalid_client_metadata", "redirect_uris is required")
+    redirect_uris = [str(u) for u in redirect_uris]
+    if any(not _valid_redirect_uri(u) for u in redirect_uris):
+        return _oauth_error(400, "invalid_redirect_uri", "One or more redirect_uris are not valid URIs")
+    grant_types = body.get("grant_types") or ["authorization_code", "refresh_token"]
+    if isinstance(grant_types, str):
+        grant_types = [grant_types]
+    response_types = body.get("response_types") or ["code"]
+    if isinstance(response_types, str):
+        response_types = [response_types]
+    method = str(body.get("token_endpoint_auth_method") or "none").strip() or "none"
+    if method not in {"none", "client_secret_post", "client_secret_basic"}:
+        return _oauth_error(400, "invalid_client_metadata", "Unsupported token_endpoint_auth_method")
+    client_name = str(body.get("client_name") or "mcp-client").strip() or "mcp-client"
+    client_id = "mcp-" + secrets.token_urlsafe(16)
+    issued_at = int(time.time())
+    rec: Dict[str, Any] = {
+        "client_name": client_name,
+        "redirect_uris": redirect_uris,
+        "grant_types": list(grant_types),
+        "response_types": list(response_types),
+        "token_endpoint_auth_method": method,
+        "client_id_issued_at": issued_at,
+        "static": False,
+    }
+    resp: Dict[str, Any] = {
+        "client_id": client_id,
+        "client_id_issued_at": issued_at,
+        "client_name": client_name,
+        "redirect_uris": redirect_uris,
+        "grant_types": rec["grant_types"],
+        "response_types": rec["response_types"],
+        "token_endpoint_auth_method": method,
+    }
+    if method != "none":
+        secret = secrets.token_urlsafe(32)
+        rec["client_secret_hash"] = _sha256_hex(secret)
+        rec["client_secret_expires_at"] = 0
+        resp["client_secret"] = secret
+        resp["client_secret_expires_at"] = 0
+    with _oauth_lock:
+        st = _oauth_load()
+        st.setdefault("clients", {})[client_id] = rec
+        _oauth_save(st)
+    return _oauth_json(resp, status=201)
+
+
+def _authorize_params(data: Dict[str, Any]) -> Dict[str, str]:
+    keys = [
+        "client_id", "redirect_uri", "state", "code_challenge",
+        "code_challenge_method", "response_type", "scope", "resource",
+    ]
+    return {k: str(data.get(k) or "") for k in keys if data.get(k)}
+
+
+async def oauth_authorize(request: Request) -> Response:
+    if request.method == "POST":
+        data = await _read_oauth_body(request)
+    else:
+        data = {k: v for k, v in request.query_params.items()}
+    params = _authorize_params(data)
+    client_id = params.get("client_id") or ""
+    redirect_uri = params.get("redirect_uri") or ""
+    response_type = (params.get("response_type") or "code").strip() or "code"
+    challenge = params.get("code_challenge") or ""
+    method = (params.get("code_challenge_method") or "").strip()
+    with _oauth_lock:
+        st = _oauth_load()
+        client = _get_client(st, client_id)
+    if not client:
+        return HTMLResponse(
+            "unknown client_id", status_code=400,
+            headers={"cache-control": "no-store", **CORS_HEADERS},
+        )
+    if not redirect_uri or not _redirect_uri_allowed(client, redirect_uri):
+        return HTMLResponse(
+            "bad redirect_uri", status_code=400, media_type="text/plain",
+            headers={"cache-control": "no-store", **CORS_HEADERS},
+        )
+    if response_type != "code":
+        return HTMLResponse(
+            "unsupported response_type", status_code=400,
+            headers={"cache-control": "no-store", **CORS_HEADERS},
+        )
+    public = _is_public_client(client)
+    if public or challenge:
+        if not challenge:
+            return HTMLResponse(
+                "code_challenge required", status_code=400,
+                headers={"cache-control": "no-store", **CORS_HEADERS},
+            )
+        if method != "S256":
+            return HTMLResponse(
+                "code_challenge_method must be S256", status_code=400,
+                headers={"cache-control": "no-store", **CORS_HEADERS},
+            )
+
+    if request.method == "GET":
+        csrf = secrets.token_urlsafe(24)
+        with _oauth_lock:
+            st = _oauth_load()
+            st.setdefault("csrf", {})[csrf] = {"exp": int(time.time()) + CSRF_TTL_SEC, "params": params}
+            _oauth_save(st)
+        fields = dict(params)
+        fields["csrf"] = csrf
+        page = _authorize_html({**client, "client_id": client_id}, fields)
+        return HTMLResponse(page, status_code=200, headers={"cache-control": "no-store", **CORS_HEADERS})
+
+    csrf = str(data.get("csrf") or "")
+    approve = str(data.get("approve") or "")
+    with _oauth_lock:
+        st = _oauth_load()
+        csrf_rec = (st.get("csrf") or {}).pop(csrf, None)
+        _oauth_save(st)
+    if not csrf or not csrf_rec or int(csrf_rec.get("exp") or 0) <= int(time.time()):
+        fields = dict(params)
+        page = _authorize_html({**client, "client_id": client_id}, fields, error="Approval form expired. Reload and try again.")
+        return HTMLResponse(page, status_code=401, headers={"cache-control": "no-store", **CORS_HEADERS})
+    snap = csrf_rec.get("params") or {}
+    for key in ("client_id", "redirect_uri", "state", "code_challenge", "code_challenge_method", "response_type"):
+        if str(snap.get(key) or "") != str(params.get(key) or ""):
+            return HTMLResponse("csrf mismatch", status_code=400, headers={"cache-control": "no-store", **CORS_HEADERS})
+    if approve not in {"1", "true", "Approve", "approve"}:
+        fields = dict(params)
+        fields["csrf"] = secrets.token_urlsafe(24)
+        with _oauth_lock:
+            st = _oauth_load()
+            st.setdefault("csrf", {})[fields["csrf"]] = {"exp": int(time.time()) + CSRF_TTL_SEC, "params": params}
+            _oauth_save(st)
+        page = _authorize_html({**client, "client_id": client_id}, fields, error="Approval was not confirmed.")
+        return HTMLResponse(page, status_code=401, headers={"cache-control": "no-store", **CORS_HEADERS})
+
+    code = secrets.token_urlsafe(32)
+    with _oauth_lock:
+        st = _oauth_load()
+        st.setdefault("codes", {})[_sha256_hex(code)] = {
+            "client_id": client_id,
+            "redirect_uri": redirect_uri,
+            "code_challenge": challenge,
+            "code_challenge_method": method or "S256",
+            "scope": params.get("scope") or "mcp",
+            "resource": params.get("resource") or "",
+            "exp": int(time.time()) + AUTH_CODE_TTL_SEC,
+        }
+        _oauth_save(st)
+    dest = urlparse(redirect_uri)
+    from urllib.parse import parse_qsl, urlunparse
+    q = dict(parse_qsl(dest.query, keep_blank_values=True))
+    q["code"] = code
+    if params.get("state"):
+        q["state"] = params["state"]
+    location = urlunparse((dest.scheme, dest.netloc, dest.path, dest.params, urlencode(q), dest.fragment))
+    return RedirectResponse(location, status_code=302, headers={"cache-control": "no-store", **CORS_HEADERS})
+
+
+async def oauth_token(request: Request) -> JSONResponse:
+    body = await _read_oauth_body(request)
+    grant = str(body.get("grant_type") or "").strip()
+    with _oauth_lock:
+        st = _oauth_load()
+        client, err = _authenticate_oauth_client(request, body, st)
+        if err:
+            return err
+        assert client is not None
+        client_id = client["client_id"]
+        now = int(time.time())
+        if grant == "authorization_code":
+            code = str(body.get("code") or "")
+            rec = (st.get("codes") or {}).pop(_sha256_hex(code), None) if code else None
+            if rec:
+                _oauth_save(st)
+            if not rec or int(rec.get("exp") or 0) <= now:
+                return _oauth_error(400, "invalid_grant", "Authorization code is invalid or expired")
+            if rec.get("client_id") != client_id:
+                return _oauth_error(400, "invalid_grant", "Authorization code was issued to a different client")
+            presented_redirect = str(body.get("redirect_uri") or "")
+            if presented_redirect and presented_redirect != rec.get("redirect_uri"):
+                return _oauth_error(400, "invalid_grant", "redirect_uri mismatch")
+            challenge = rec.get("code_challenge") or ""
+            if challenge:
+                verifier = str(body.get("code_verifier") or "")
+                if rec.get("code_challenge_method") != "S256" or pkce_challenge_s256(verifier) != challenge:
+                    return _oauth_error(400, "invalid_grant", "PKCE verification failed")
+            tokens = _mint_tokens(st, client_id, scope=str(rec.get("scope") or "mcp"))
+            _oauth_save(st)
+            return _oauth_json(tokens)
+        if grant == "refresh_token":
+            refresh = str(body.get("refresh_token") or "")
+            rec = (st.get("refresh") or {}).pop(_sha256_hex(refresh), None) if refresh else None
+            if rec:
+                _oauth_save(st)
+            if not rec or int(rec.get("exp") or 0) <= now:
+                return _oauth_error(400, "invalid_grant", "Refresh token is invalid or expired")
+            if rec.get("client_id") != client_id:
+                return _oauth_error(400, "invalid_grant", "Refresh token was issued to a different client")
+            tokens = _mint_tokens(st, client_id, scope=str(rec.get("scope") or "mcp"))
+            _oauth_save(st)
+            return _oauth_json(tokens)
+        return _oauth_error(400, "unsupported_grant_type", "Supported grants: authorization_code, refresh_token")
+
 
 class BearerAuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
-        if request.url.path == "/healthz":
-            return await call_next(request)
-        if BRIDGE_TOKEN:
-            auth = request.headers.get("Authorization", "")
-            path_secret = request.query_params.get("token", "")
-            if auth != f"Bearer {BRIDGE_TOKEN}" and path_secret != BRIDGE_TOKEN:
-                return JSONResponse({"error": "Unauthorized — missing Bearer COLAB_MCP_BRIDGE_TOKEN"}, status_code=401)
-        return await call_next(request)
+        if request.method == "OPTIONS":
+            return Response(status_code=204, headers=CORS_HEADERS)
+        path = request.url.path
+        if _is_public_path(path):
+            response = await call_next(request)
+            for k, v in CORS_HEADERS.items():
+                response.headers.setdefault(k, v)
+            return response
+        auth = request.headers.get("Authorization", "")
+        presented = ""
+        if auth.lower().startswith("bearer "):
+            presented = auth.split(None, 1)[1].strip()
+        path_secret = request.query_params.get("token", "")
+        ok = static_bearer_ok(presented) or static_bearer_ok(path_secret) or oauth_access_token_ok(presented)
+        if not ok:
+            origin = public_origin(request)
+            return JSONResponse(
+                {"error": "Unauthorized — missing or invalid Bearer token"},
+                status_code=401,
+                headers={
+                    "WWW-Authenticate": _www_authenticate(origin),
+                    "cache-control": "no-store",
+                    **CORS_HEADERS,
+                },
+            )
+        response = await call_next(request)
+        for k, v in CORS_HEADERS.items():
+            response.headers.setdefault(k, v)
+        return response
 
 
 async def healthz(_request: Request) -> JSONResponse:
-    return JSONResponse({"ok": True, "service": "vesper-sovereign-colab-mcp", "idle_timeout_sec": IDLE_TIMEOUT_SEC})
+    return JSONResponse(
+        {"ok": True, "service": "vesper-sovereign-colab-mcp", "idle_timeout_sec": IDLE_TIMEOUT_SEC},
+        headers=CORS_HEADERS,
+    )
+
+
+def _oauth_routes() -> List[Route]:
+    return [
+        Route("/healthz", endpoint=healthz, methods=["GET", "HEAD"]),
+        Route("/.well-known/oauth-protected-resource", endpoint=oauth_protected_resource, methods=["GET", "HEAD"]),
+        Route("/.well-known/oauth-protected-resource/mcp", endpoint=oauth_protected_resource, methods=["GET", "HEAD"]),
+        Route("/.well-known/oauth-authorization-server", endpoint=oauth_authorization_server, methods=["GET", "HEAD"]),
+        Route("/.well-known/oauth-authorization-server/mcp", endpoint=oauth_authorization_server, methods=["GET", "HEAD"]),
+        Route("/.well-known/openid-configuration", endpoint=oauth_authorization_server, methods=["GET", "HEAD"]),
+        Route("/register", endpoint=oauth_register, methods=["POST"]),
+        Route("/authorize", endpoint=oauth_authorize, methods=["GET", "POST"]),
+        Route("/token", endpoint=oauth_token, methods=["POST"]),
+    ]
 
 
 def main() -> None:
@@ -372,7 +984,6 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8788)
     args = parser.parse_args()
     threading.Thread(target=_idle_watchdog_loop, daemon=True).start()
-    # Must build the streamable app first so mcp.session_manager exists.
     mcp_http_app = mcp.streamable_http_app()
 
     @contextlib.asynccontextmanager
@@ -382,7 +993,7 @@ def main() -> None:
 
     app = Starlette(
         routes=[
-            Route("/healthz", endpoint=healthz),
+            *_oauth_routes(),
             Mount("/", app=mcp_http_app),
         ],
         lifespan=lifespan,
