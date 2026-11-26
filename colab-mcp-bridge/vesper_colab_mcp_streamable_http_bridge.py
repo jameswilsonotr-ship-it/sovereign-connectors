@@ -47,8 +47,9 @@ def _run_colab_cli(args: list[str], timeout: int = 300) -> Dict[str, Any]:
     _touch_activity()
     cmd = [COLAB_BIN] + args
     env = os.environ.copy()
-    # Headless Linux guard: bypass missing GNOME/D-Bus keyring so colab-cli uses ~/.config/colab-cli/token.json cleanly
-    env.setdefault("PYTHON_KEYRING_BACKEND", "keyring.backends.null.Keyring")
+    # CRITICAL: Never set PYTHON_KEYRING_BACKEND=keyring.backends.null.Keyring — null keyring returns None
+    # and causes google-colab-cli to overwrite ~/.config/colab-cli/token.json! Preserve default file fallback.
+    env.pop("PYTHON_KEYRING_BACKEND", None)
     env.setdefault("COLAB_CLI_NO_UPDATE_CHECK", "1")
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False, env=env)
