@@ -46,8 +46,12 @@ def _touch_activity() -> None:
 def _run_colab_cli(args: list[str], timeout: int = 300) -> Dict[str, Any]:
     _touch_activity()
     cmd = [COLAB_BIN] + args
+    env = os.environ.copy()
+    # Headless Linux guard: bypass missing GNOME/D-Bus keyring so colab-cli uses ~/.config/colab-cli/token.json cleanly
+    env.setdefault("PYTHON_KEYRING_BACKEND", "keyring.backends.null.Keyring")
+    env.setdefault("COLAB_CLI_NO_UPDATE_CHECK", "1")
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False, env=env)
         _touch_activity()
         return {
             "ok": proc.returncode == 0,
