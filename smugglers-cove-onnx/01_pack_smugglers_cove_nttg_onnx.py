@@ -54,9 +54,9 @@ MODELS = [
         "filename": "depth_anything_v2_vits_int8.onnx",
         "role": "Depth-Anything-V2-Small INT8 monocular depth estimator for 27 Lane-A 3D parallax plates",
         "urls": [
-            "https://huggingface.co/onnx-community/depth-anything-v2-small-ONNX/resolve/main/onnx/model_int8.onnx",
-            "https://huggingface.co/onnx-community/depth-anything-v2-small-ONNX/resolve/main/onnx/model_q4f16.onnx",
-            "https://huggingface.co/onnx-community/depth-anything-v2-small-ONNX/resolve/main/onnx/model_fp16.onnx",
+            "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_int8.onnx",
+            "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_q4f16.onnx",
+            "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_fp16.onnx",
         ],
         "min_bytes": 10_000_000,
     },
