@@ -8,6 +8,7 @@ Pinned for mcp[cli]>=1.8.0,<2 (verified live on 127.0.0.1:8788 with ~/.config/co
 """
 
 import argparse
+import contextlib
 import json
 import os
 import subprocess
@@ -18,6 +19,7 @@ from pathlib import Path
 from typing import Any, Dict
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
@@ -88,7 +90,13 @@ def _idle_watchdog_loop() -> None:
             _touch_activity()
 
 
-mcp = FastMCP("vesper-sovereign-colab-mcp")
+mcp = FastMCP(
+    "vesper-sovereign-colab-mcp",
+    # Bearer auth already guards /mcp. Disable DNS-rebinding Host checks so
+    # Tailscale Funnel :8443 and trycloudflare slugs are both accepted.
+    transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+)
+
 
 
 @mcp.tool()
@@ -224,7 +232,21 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8788)
     args = parser.parse_args()
     threading.Thread(target=_idle_watchdog_loop, daemon=True).start()
-    app = Starlette(routes=[Route("/healthz", endpoint=healthz), Mount("/", app=mcp.streamable_http_app())])
+    # Must build the streamable app first so mcp.session_manager exists.
+    mcp_http_app = mcp.streamable_http_app()
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_app):
+        async with mcp.session_manager.run():
+            yield
+
+    app = Starlette(
+        routes=[
+            Route("/healthz", endpoint=healthz),
+            Mount("/", app=mcp_http_app),
+        ],
+        lifespan=lifespan,
+    )
     app.add_middleware(BearerAuthMiddleware)
     uvicorn.run(app, host=args.host, port=args.port)
 
