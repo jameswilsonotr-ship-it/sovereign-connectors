@@ -1,0 +1,19 @@
+{
+  "project": "NOTHING_TURNS_TO_GLASS_36SHOT_KEYFRAMES_v2",
+  "total_shots": 36,
+  "total_bytes": 20938323,
+  "heavy_olette_drive_pipe_folder_id": "1u_1F39n0LLXtattd7cq5jLgFYd0zzd1h",
+  "folder_20_id": "1orpRy6wEuWeJwRZ2f59uRetJYRhx5AS8",
+  "drive_zip_shards_in_olette_pipe": [
+    {"part": "1 (S01-S12)", "filename": "nttg_keyframes_part1_S01_to_S12.zip", "drive_id": "1qHST_iFp3ydEHcYHGWJaC9VTXNLT1qQv", "bytes": 6637443},
+    {"part": "2 (S13-S24)", "filename": "nttg_keyframes_part2_S13_to_S24.zip", "drive_id": "1Te8E0nzbRR85eQME3W1dR2RiKIt_63Bs", "bytes": 5976173},
+    {"part": "3A (S25-S30)", "filename": "nttg_keyframes_part3A_S25_to_S30.zip", "drive_id": "1UDs5SVWttvuI1sOLAlIRzB5hBbXy3ocH", "bytes": 4201974},
+    {"part": "3B (S31-S36)", "filename": "nttg_keyframes_part3B_S31_to_S36.zip", "drive_id": "1toXaAjHRVeT_mr_B4ukxbkrfCs9FSmpT", "bytes": 4126277}
+  ],
+  "cut_target_folders_in_folder_14": {
+    "CUT_01_COLAB_LATENTSYNC_L4": "1Hus8iMIXkZ-sq0l9PBSkppEkwSTsb6o9",
+    "CUT_02_RUNPOD_WAN21_LATENTSYNC_4090": "1SzePRfqsQpSGbiUGsXia2uNE_PBPPMu2",
+    "CUT_03_GOOGLE_VEO_FLOW_16X9": "1PqgmOCsBCmfPIXDig_V7Si1DNCRfvOo2",
+    "CUT_04_GROK_IMAGINE_FULL_CINEMA": "1zCMg8ETEyoD2af6tsekuOepPDzWaD_c5"
+  }
+}
