@@ -1,0 +1,194 @@
+{
+  "authored": [
+    ".github/",
+    "root"
+  ],
+  "breaks": [
+    {
+      "doors": 2,
+      "importedBy": [],
+      "importedByTests": [
+        "tests"
+      ],
+      "kind": "part",
+      "name": "colab_runner",
+      "partLabel": "colab_runner"
+    }
+  ],
+  "changes": {
+    "fileCounts": {
+      "added": 0,
+      "changed": 12,
+      "moved": 0,
+      "parts": 3,
+      "removed": 0
+    },
+    "items": [
+      {
+        "kind": "counts",
+        "sentence": "Nothing structural changed since 2026-11-26; 12 files changed content.",
+        "subjects": []
+      }
+    ],
+    "since": {
+      "commit": "bc2299f62fa4c272f825d9c9e88d9e3912f7a36c",
+      "generatedAt": "2026-11-26T17:53:13.302Z"
+    },
+    "unchanged": true
+  },
+  "changesTogether": [],
+  "changesTogetherNote": [
+    "Window: 180 days; a pair counts from 3 shared commits, since the window holds fewer than 30 qualifying commits."
+  ],
+  "changesTogetherWithTests": 0,
+  "commit": "04a96eb3296e75e621e95d2db99b4f7bbff0f23b",
+  "defaultBranch": "main",
+  "derived": "4 parts, mostly Python (39 files), JavaScript (3), CSS (2), TypeScript (2), shell (2) and Astro (1). Work enters through 3 doors; the busiest is CI, which reaches 3 parts. It deploys a site to GitHub Pages.",
+  "doors": [
+    {
+      "checks": [
+        "colab_runner/",
+        "examples/"
+      ],
+      "checksCount": 2,
+      "checksMore": 0,
+      "file": ".github/workflows/ci.yml",
+      "id": ".github/workflows/ci.yml",
+      "landings": [],
+      "name": "CI",
+      "pushes": false,
+      "reach": [
+        {
+          "boundary": "colab_runner",
+          "depth": 0,
+          "files": 17
+        },
+        {
+          "boundary": "root",
+          "depth": 0,
+          "files": 1
+        },
+        {
+          "boundary": "tests",
+          "depth": 0,
+          "files": 21
+        }
+      ],
+      "runs": [
+        "scripts/check-audit-allowlist.mjs",
+        "scripts/check-audit-allowlist.test.mjs",
+        "verify.sh",
+        "site/astro.config.mjs",
+        "site/src/",
+        "tests/"
+      ],
+      "runsCount": 6,
+      "runsMore": 24,
+      "sends": [
+        "uploads coverage to Codecov"
+      ],
+      "stages": [],
+      "triggers": [
+        "on a pull request to main",
+        "on a push to main touching 10 paths",
+        "or by hand"
+      ],
+      "untracked": "site/audit-report.json, which is not tracked"
+    },
+    {
+      "checks": [],
+      "checksCount": 0,
+      "checksMore": 0,
+      "file": ".github/workflows/pages.yml",
+      "id": ".github/workflows/pages.yml",
+      "landings": [],
+      "name": "Deploy site to GitHub Pages",
+      "pushes": false,
+      "reach": [],
+      "runs": [
+        "site/astro.config.mjs",
+        "site/src/"
+      ],
+      "runsCount": 2,
+      "runsMore": 0,
+      "sends": [
+        "deploys the site on main"
+      ],
+      "stages": [],
+      "triggers": [
+        "on a push to main touching 2 paths",
+        "or by hand"
+      ]
+    },
+    {
+      "checks": [],
+      "checksCount": 0,
+      "checksMore": 0,
+      "file": "pyproject.toml",
+      "id": "pyproject.toml#colab_runner",
+      "kind": "package",
+      "landings": [],
+      "name": "colab_runner",
+      "pushes": false,
+      "reach": [
+        {
+          "boundary": "colab_runner",
+          "depth": 0,
+          "files": 1
+        }
+      ],
+      "runs": [
+        "colab_runner/__init__.py"
+      ],
+      "runsCount": 1,
+      "runsMore": 0,
+      "sends": [],
+      "stages": [],
+      "triggers": [],
+      "unpublished": true
+    }
+  ],
+  "duplicates": [],
+  "duplicatesLead": null,
+  "duplicatesNote": [],
+  "edges": [],
+  "engine": "1.26.0",
+  "generated": [],
+  "generatedAt": "2026-11-26T18:40:55.701Z",
+  "limits": [
+    "6 writes and 10 reads use paths built at run time and are not named here.",
+    "1 write goes to places this repository does not track, so it is not listed as generated.",
+    "16 writes and 27 reads go to a path their caller passes, not to this repository.",
+    "1 write goes to a temporary directory or a path its caller passes, not to this repository.",
+    "24 files belong to no part: examples/merchant_league_seats/README.md, examples/merchant_league_seats/colab-window.toml, examples/merchant_league_seats/response_schema.json and 21 more.",
+    "Statistics confidence is low: fewer than 30 qualifying commits in the window, and fewer than 25 source files reach 10 revisions."
+  ],
+  "mainDoor": ".github/workflows/ci.yml",
+  "partLabels": {
+    ".github": ".github",
+    "colab_runner": "colab_runner",
+    "root": "the repository root",
+    "tests": "tests"
+  },
+  "parts": 4,
+  "readers": [],
+  "repo": "mcp-tool-shop-org/colab-runner",
+  "sequences": [],
+  "startDoor": ".github/workflows/ci.yml",
+  "startHere": [],
+  "startNote": "CI runs no code this map can follow; it only checks code, so there is no path of files to read in order.",
+  "summary": null,
+  "summaryFrom": null,
+  "testFiles": 22,
+  "testedBy": {
+    "colab_runner": 18
+  },
+  "testedCodeParts": 1,
+  "unnamedWrites": 6,
+  "unread": [],
+  "unreadFiles": 0,
+  "unreadNote": [],
+  "untested": [],
+  "untestedNote": [],
+  "written": 0
+}

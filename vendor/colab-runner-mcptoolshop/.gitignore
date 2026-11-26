@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.coverage
+coverage.xml
+.venv/
+node_modules/
+site/.astro/
+site/dist/
+site/node_modules/
+.polyglot-cache.json
+site/audit-report.json
